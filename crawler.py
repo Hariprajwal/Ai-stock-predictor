@@ -1,10 +1,17 @@
 import os
 import json
 import datetime
+import csv
+import urllib.request
+from threading import RLock
 import yfinance as yf
 from config import CACHE_DIR, DEFAULT_INDIAN_TICKERS
+from market_db import record_stock_snapshot
 
 CACHE_FILE = os.path.join(CACHE_DIR, "stock_data_cache.json")
+UNIVERSE_CACHE_FILE = os.path.join(CACHE_DIR, "nse_equity_universe.json")
+NSE_EQUITIES_URL = "https://archives.nseindia.com/content/equities/EQUITY_L.csv"
+CACHE_LOCK = RLock()
 
 def format_indian_currency(amount, currency="INR"):
     if amount is None:
@@ -28,6 +35,23 @@ def format_indian_currency(amount, currency="INR"):
     else:
         return f"₹{amount:,.2f}"
 
+def normalize_percent(value):
+    if value is None:
+        return 0.0
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return numeric if numeric > 1 else numeric * 100
+
+def normalize_cached_stock(stock):
+    if not isinstance(stock, dict):
+        return stock
+    dividend_yield = stock.get("dividend_yield")
+    if isinstance(dividend_yield, (int, float)) and dividend_yield > 25:
+        stock["dividend_yield"] = round(dividend_yield / 100, 4)
+    return stock
+
 def resolve_ticker(ticker_symbol):
     """
     Cleans and resolves the stock ticker.
@@ -50,6 +74,66 @@ def resolve_ticker(ticker_symbol):
             pass
             
     return ticker_clean
+
+def get_nse_equity_universe(force_refresh=False):
+    """
+    Returns the official NSE EQ-series stock universe.
+    The list is cached separately so the app can expose market-wide search
+    without crawling every ticker during normal server startup.
+    """
+    if os.path.exists(UNIVERSE_CACHE_FILE) and not force_refresh:
+        try:
+            with open(UNIVERSE_CACHE_FILE, "r") as f:
+                cached = json.load(f)
+            last_updated = datetime.datetime.strptime(cached.get("last_updated", ""), "%Y-%m-%d %H:%M:%S")
+            if datetime.datetime.now() - last_updated < datetime.timedelta(days=7):
+                return cached.get("stocks", [])
+        except Exception as e:
+            print(f"Error loading NSE universe cache: {e}")
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+    }
+    req = urllib.request.Request(NSE_EQUITIES_URL, headers=headers)
+
+    try:
+        with urllib.request.urlopen(req, timeout=20) as response:
+            csv_data = response.read().decode("utf-8")
+
+        stocks = []
+        reader = csv.DictReader(csv_data.splitlines())
+        for row in reader:
+            clean_row = {key.strip(): value for key, value in row.items() if key}
+            if clean_row.get("SERIES", "").strip().upper() != "EQ":
+                continue
+            symbol = clean_row.get("SYMBOL", "").strip().upper()
+            name = clean_row.get("NAME OF COMPANY", "").strip()
+            if symbol:
+                stocks.append({
+                    "ticker": f"{symbol}.NS",
+                    "symbol": symbol,
+                    "name": name or symbol,
+                    "source": "NSE"
+                })
+
+        stocks.sort(key=lambda item: item["symbol"])
+        with open(UNIVERSE_CACHE_FILE, "w") as f:
+            json.dump({
+                "last_updated": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "stocks": stocks
+            }, f, indent=2)
+        return stocks
+    except Exception as e:
+        print(f"Failed to download NSE universe: {e}")
+        return [
+            {
+                "ticker": ticker,
+                "symbol": ticker.replace(".NS", ""),
+                "name": ticker.replace(".NS", ""),
+                "source": "fallback"
+            }
+            for ticker in DEFAULT_INDIAN_TICKERS
+        ]
 
 def crawl_stock_details(ticker_symbol):
     """
@@ -179,8 +263,8 @@ def crawl_stock_details(ticker_symbol):
             "currency": currency,
             "price": float(price) if price else 0.0,
             "formatted_price": format_indian_currency(price, currency),
-            "dividend_yield": float(dividend_yield) * 100 if dividend_yield else 0.0,
-            "payout_ratio": float(payout_ratio) * 100 if payout_ratio else 0.0,
+            "dividend_yield": normalize_percent(dividend_yield),
+            "payout_ratio": normalize_percent(payout_ratio),
             "market_cap": market_cap,
             "formatted_market_cap": format_indian_currency(market_cap, currency),
             "pe_ratio": float(pe_ratio) if pe_ratio else None,
@@ -207,11 +291,14 @@ def load_cached_stock_data(force_refresh=False):
     
     if cache_exists and not force_refresh:
         try:
-            with open(CACHE_FILE, "r") as f:
-                data = json.load(f)
+            with CACHE_LOCK:
+                with open(CACHE_FILE, "r") as f:
+                    data = json.load(f)
                 
             # Verify if the cache is stale (older than 24 hours)
             if "last_updated" in data:
+                for stock in data.get("stocks", {}).values():
+                    normalize_cached_stock(stock)
                 last_upd = datetime.datetime.strptime(data["last_updated"], "%Y-%m-%d %H:%M:%S")
                 if datetime.datetime.now() - last_upd < datetime.timedelta(hours=24):
                     print("Loading stock data from local cache...")
@@ -241,8 +328,9 @@ def load_cached_stock_data(force_refresh=False):
 def save_stock_data_cache(data):
     """Saves stock data to the cache JSON file."""
     try:
-        with open(CACHE_FILE, "w") as f:
-            json.dump(data, f, indent=2)
+        with CACHE_LOCK:
+            with open(CACHE_FILE, "w") as f:
+                json.dump(data, f, indent=2)
         print("Stock cache saved successfully.")
     except Exception as e:
         print(f"Failed to save stock cache: {e}")
@@ -269,6 +357,7 @@ def crawl_and_cache_ticker(ticker_symbol):
     # Crawl fresh details
     details = crawl_stock_details(ticker_resolved)
     if details:
+        record_stock_snapshot(details)
         cache["stocks"][ticker_resolved] = details
         # Update timestamp of the cache itself
         cache["last_updated"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")

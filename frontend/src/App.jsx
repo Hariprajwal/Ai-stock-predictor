@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { 
   Calendar as CalendarIcon, 
   ChevronLeft, 
@@ -8,9 +8,7 @@ import {
   Sparkles, 
   Clock, 
   Info, 
-  X, 
-  AlertCircle,
-  TrendingDown
+  X
 } from 'lucide-react';
 
 const API_BASE = 'http://localhost:8000';
@@ -27,14 +25,18 @@ export default function App() {
   const [currentDate, setCurrentDate] = useState(new Date(2026, 5, 16)); // June 16, 2026
   const [activeTab, setActiveTab] = useState('calendar');
   const [watchlist, setWatchlist] = useState([]);
+  const [marketStats, setMarketStats] = useState({ cached_count: 0, universe_count: 0 });
   const [calendarEvents, setCalendarEvents] = useState([]);
   const [marketNews, setMarketNews] = useState([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [isSearching, setIsSearching] = useState(false);
+  const [crawlerStatus, setCrawlerStatus] = useState(null);
   
   // Drawer States
   const [selectedStock, setSelectedStock] = useState(null);
   const [aiAnalysis, setAiAnalysis] = useState(null);
+  const [selectedStockForecast, setSelectedStockForecast] = useState(null);
+  const [aiProviderInfo, setAiProviderInfo] = useState({ provider: 'AI Brain', model: 'Auto-rotating' });
   const [aiLoading, setAiLoading] = useState(false);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   
@@ -44,17 +46,6 @@ export default function App() {
   // Toast notifications
   const [toast, setToast] = useState({ message: '', show: false });
 
-  // Load calendar and news data on month/year changes
-  useEffect(() => {
-    fetchCalendarData(currentDate.getMonth() + 1, currentDate.getFullYear());
-    fetchMarketNews();
-  }, [currentDate]);
-
-  // Load watchlist on mount
-  useEffect(() => {
-    fetchWatchlist();
-  }, []);
-
   const showToast = (message) => {
     setToast({ message, show: true });
     setTimeout(() => {
@@ -62,30 +53,16 @@ export default function App() {
     }, 4000);
   };
 
-  const fetchWatchlist = async () => {
+  const fetchWatchlist = useCallback(async () => {
     try {
-      const response = await fetch(`${API_BASE}/api/calendar?month=${currentDate.getMonth() + 1}&year=${currentDate.getFullYear()}`);
+      const response = await fetch(`${API_BASE}/api/stocks?limit=1000&include_universe=true`);
       if (response.ok) {
         const data = await response.json();
-        // Extract unique stocks from events, or default to cache structure
-        const stocksMap = {};
-        data.events.forEach(e => {
-          stocksMap[e.ticker] = {
-            ticker: e.ticker,
-            name: e.name,
-            sector: e.sector,
-            price: e.price,
-            formatted_price: e.formatted_price,
-            dividend_yield: e.dividend_yield
-          };
+        setMarketStats({
+          cached_count: data.cached_count || 0,
+          universe_count: data.universe_count || 0
         });
-        
-        const stocksList = Object.values(stocksMap);
-        if (stocksList.length > 0) {
-          setWatchlist(stocksList);
-        } else {
-          setWatchlist(INITIAL_WATCHLIST);
-        }
+        setWatchlist(data.stocks && data.stocks.length > 0 ? data.stocks : INITIAL_WATCHLIST);
       } else {
         setWatchlist(INITIAL_WATCHLIST);
       }
@@ -93,9 +70,9 @@ export default function App() {
       console.error('Failed to load watchlist:', e);
       setWatchlist(INITIAL_WATCHLIST);
     }
-  };
+  }, []);
 
-  const fetchCalendarData = async (month, year) => {
+  const fetchCalendarData = useCallback(async (month, year) => {
     try {
       const response = await fetch(`${API_BASE}/api/calendar?month=${month}&year=${year}`);
       if (response.ok) {
@@ -105,9 +82,9 @@ export default function App() {
     } catch (e) {
       console.error('Failed to fetch calendar data:', e);
     }
-  };
+  }, []);
 
-  const fetchMarketNews = async () => {
+  const fetchMarketNews = useCallback(async () => {
     try {
       const response = await fetch(`${API_BASE}/api/news`);
       if (response.ok) {
@@ -117,7 +94,42 @@ export default function App() {
     } catch (e) {
       console.error('Failed to fetch news:', e);
     }
-  };
+  }, []);
+
+  const fetchCrawlerStatus = useCallback(async () => {
+    try {
+      const response = await fetch(`${API_BASE}/api/crawl/status`);
+      if (response.ok) {
+        const data = await response.json();
+        setCrawlerStatus(data);
+      }
+    } catch (e) {
+      console.error('Failed to fetch crawler status:', e);
+    }
+  }, []);
+
+  // Load calendar and news data on month/year changes
+  useEffect(() => {
+    Promise.resolve().then(() => {
+      fetchCalendarData(currentDate.getMonth() + 1, currentDate.getFullYear());
+      fetchMarketNews();
+    });
+  }, [currentDate, fetchCalendarData, fetchMarketNews]);
+
+  // Load watchlist on mount
+  useEffect(() => {
+    Promise.resolve().then(() => {
+      fetchWatchlist();
+    });
+  }, [fetchWatchlist]);
+
+  useEffect(() => {
+    Promise.resolve().then(() => {
+      fetchCrawlerStatus();
+    });
+    const id = window.setInterval(fetchCrawlerStatus, 15000);
+    return () => window.clearInterval(id);
+  }, [fetchCrawlerStatus]);
 
   const handleSearch = async (e) => {
     e.preventDefault();
@@ -149,6 +161,8 @@ export default function App() {
             },
             ...prev
           ]);
+        } else {
+          setWatchlist(prev => prev.map(item => item.ticker === stockData.ticker ? { ...item, ...stockData, is_cached: true } : item));
         }
         
         // Refresh calendar events
@@ -173,9 +187,9 @@ export default function App() {
     setIsDrawerOpen(true);
     setAiLoading(true);
     setAiAnalysis(null);
+    setSelectedStockForecast(null);
     
     // Fetch full stock details from server if we just clicked a basic watchlist item
-    let fullStock = stock;
     try {
       // In case we only have watchlist item metrics, search again to ensure recent info
       const searchRes = await fetch(`${API_BASE}/api/search`, {
@@ -184,7 +198,7 @@ export default function App() {
         body: JSON.stringify({ ticker: stock.ticker })
       });
       if (searchRes.ok) {
-        fullStock = await searchRes.json();
+        const fullStock = await searchRes.json();
         setSelectedStock(fullStock);
       }
     } catch (e) {
@@ -196,12 +210,16 @@ export default function App() {
       if (response.ok) {
         const data = await response.json();
         setAiAnalysis(data.analysis_md);
+        setSelectedStockForecast(data.forecast_data);
+        setAiProviderInfo({ provider: data.provider || 'AI Brain', model: data.model || 'Auto-rotating' });
       } else {
         setAiAnalysis('### Error\nFailed to generate AI analysis.');
+        setSelectedStockForecast(null);
       }
     } catch (e) {
       console.error('Failed to fetch AI analysis:', e);
       setAiAnalysis('### Network Error\nFailed to connect to AI server.');
+      setSelectedStockForecast(null);
     } finally {
       setAiLoading(false);
     }
@@ -323,6 +341,7 @@ export default function App() {
           <div>
             <div className="brand-name">RupeeYield</div>
             <div className="brand-subtitle">NSE Calendar & AI</div>
+            <div className="creator-badge">by Hari Prajwal</div>
           </div>
         </div>
 
@@ -339,8 +358,8 @@ export default function App() {
         {/* Watchlist Section */}
         <div className="watchlist-section">
           <div className="section-title">
-            <span>Market Watchlist</span>
-            <TrendingUp size={12} color="#9ca3af" />
+            <span>NSE Market Universe</span>
+            <span className="market-count">{marketStats.cached_count}/{marketStats.universe_count || watchlist.length}</span>
           </div>
           
           <div className="watchlist-items">
@@ -358,8 +377,8 @@ export default function App() {
                   <span className="price-label">
                     {stock.formatted_price || `₹${stock.price?.toFixed(2) || 'N/A'}`}
                   </span>
-                  <span className="yield-label">
-                    {stock.dividend_yield > 0 ? `${stock.dividend_yield.toFixed(2)}%` : 'N/A'}
+                  <span className={`yield-label ${stock.is_cached === false ? 'uncached' : ''}`}>
+                    {stock.is_cached === false ? 'Crawl' : stock.dividend_yield > 0 ? `${stock.dividend_yield.toFixed(2)}%` : 'N/A'}
                   </span>
                 </div>
               </div>
@@ -383,6 +402,13 @@ export default function App() {
         </form>
 
         <div className="header-meta">
+          <div className="crawler-badge" title={crawlerStatus?.latest?.ticker || 'Background crawler'}>
+            <span className={`crawler-dot ${crawlerStatus?.worker_alive ? 'live' : ''}`}></span>
+            <span>
+              Crawler {crawlerStatus?.worker_alive ? 'Live' : 'Idle'}
+              {crawlerStatus ? ` · ${crawlerStatus.crawled}/${crawlerStatus.total}` : ''}
+            </span>
+          </div>
           <div className="market-badge">
             <span style={{ display: 'inline-block', width: '6px', height: '6px', borderRadius: '50%', background: '#10b981', boxShadow: '0 0 8px #10b981' }}></span>
             <span>NSE/BSE India</span>
@@ -569,6 +595,92 @@ export default function App() {
                   </span>
                 </div>
               </div>
+ 
+              {/* Forecast & Buy Meter Section */}
+              {selectedStockForecast && (
+                <div className="forecast-section glass-panel">
+                  <div className="forecast-header">
+                    <Sparkles size={16} color="var(--color-secondary)" />
+                    <span>RupeeYield Catalyst Forecast</span>
+                  </div>
+                  
+                  <div className="forecast-grid">
+                    {/* Speedometer Gauge */}
+                    <div className="speedometer-col">
+                      <div className="speedometer-container">
+                        <svg width="150" height="85" viewBox="0 0 100 50">
+                          {/* Background Arc */}
+                          <path d="M 10 50 A 40 40 0 0 1 90 50" fill="none" stroke="rgba(255,255,255,0.06)" strokeWidth="8" strokeLinecap="round" />
+                          {/* Color Arc Gradient */}
+                          <path d="M 10 50 A 40 40 0 0 1 90 50" fill="none" stroke="url(#speed-gradient)" strokeWidth="8" strokeLinecap="round" />
+                          <defs>
+                            <linearGradient id="speed-gradient" x1="0%" y1="0%" x2="100%" y2="0%">
+                              <stop offset="0%" stopColor="var(--color-danger)" />
+                              <stop offset="50%" stopColor="var(--color-secondary)" />
+                              <stop offset="100%" stopColor="var(--color-primary)" />
+                            </linearGradient>
+                          </defs>
+                          {/* Needle pointing to buy_rating */}
+                          <line x1="50" y1="50" x2="50" y2="15" stroke="var(--text-main)" strokeWidth="2.5" strokeLinecap="round"
+                            transform={`rotate(${(selectedStockForecast.buy_rating || 50) * 1.8 - 90} 50 50)`}
+                          />
+                          <circle cx="50" cy="50" r="4" fill="var(--text-main)" />
+                        </svg>
+                        <div className="speedometer-rating">{selectedStockForecast.buy_rating || '50'}</div>
+                        <div className="speedometer-label">Buy Score</div>
+                      </div>
+                    </div>
+
+                    {/* Metrics Cards */}
+                  <div className="forecast-metrics">
+                      <div className="forecast-metric-card">
+                        <span className="metric-lbl">Ideal Buy</span>
+                        <span className="metric-val text-yellow">
+                          {selectedStockForecast.ideal_buy_price ? `₹${Number(selectedStockForecast.ideal_buy_price).toFixed(2)}` : 'N/A'}
+                        </span>
+                      </div>
+                      <div className="forecast-metric-card">
+                        <span className="metric-lbl">Target</span>
+                        <span className="metric-val positive">
+                          {selectedStockForecast.target_price ? `₹${Number(selectedStockForecast.target_price).toFixed(2)}` : 'N/A'}
+                        </span>
+                      </div>
+                      <div className="forecast-metric-card">
+                        <span className="metric-lbl">Stop Loss</span>
+                        <span className="metric-val danger">
+                          {selectedStockForecast.stop_loss ? `₹${Number(selectedStockForecast.stop_loss).toFixed(2)}` : 'N/A'}
+                        </span>
+                      </div>
+                      <div className="forecast-metric-card">
+                        <span className="metric-lbl">Expected profit</span>
+                        <span className="metric-val positive">+{selectedStockForecast.expected_profit_pct || 0}%</span>
+                      </div>
+                      <div className="forecast-metric-card">
+                        <span className="metric-lbl">Buy Before</span>
+                        <span className="metric-val text-yellow">{selectedStockForecast.buy_before || 'N/A'}</span>
+                      </div>
+                      <div className="forecast-metric-card">
+                        <span className="metric-lbl">Exit After</span>
+                        <span className="metric-val text-muted">{selectedStockForecast.buy_after || 'N/A'}</span>
+                      </div>
+                      <div className="forecast-metric-card">
+                        <span className="metric-lbl">Confidence</span>
+                        <span className="metric-val">{selectedStockForecast.confidence || 'N/A'}%</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="forecast-summary-box">
+                    <strong>AI Catalyst View:</strong> {selectedStockForecast.forecast || 'No summary available.'}
+                    {selectedStockForecast.catalyst && (
+                      <div className="forecast-catalyst">
+                        <Info size={12} />
+                        <span>{selectedStockForecast.catalyst} · {selectedStockForecast.time_horizon || 'short term'}</span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {/* Dividends History list */}
               {selectedStock.dividends_history && selectedStock.dividends_history.length > 0 && (
@@ -593,16 +705,16 @@ export default function App() {
                 <div className="ai-header-row">
                   <div className="ai-title">
                     <Sparkles size={16} color="#eab308" />
-                    <span>Cerebras AI Analysis</span>
+                    <span>{aiProviderInfo.provider} AI Analysis</span>
                   </div>
-                  <span className="ai-badge">gpt-oss-120b</span>
+                  <span className="ai-badge">{aiProviderInfo.model}</span>
                 </div>
 
                 {aiLoading ? (
                   <div className="ai-loading">
                     <div className="spinner"></div>
                     <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
-                      Evaluating fundamentals & sentiment via Cerebras...
+                      Evaluating fundamentals & sentiment via key-rotating AI Brain...
                     </span>
                   </div>
                 ) : (

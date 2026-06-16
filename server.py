@@ -9,16 +9,20 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
+from ai_brain import AIBrain
+from background_crawler import crawler_runtime_status, start_background_crawler, stop_background_crawler
+from market_db import get_stock_history, init_market_db, record_cached_stock_snapshots, upsert_universe
 
 import config
 from crawler import (
     load_cached_stock_data, 
     crawl_and_cache_ticker, 
     resolve_ticker, 
-    format_indian_currency
+    format_indian_currency,
+    get_nse_equity_universe
 )
 
-app = FastAPI(title="Indian Stock Dividend & Earnings Calendar API")
+app = FastAPI(title="RupeeYield - Indian Stock Calendar API by Hari Prajwal")
 
 # Enable CORS for frontend development
 app.add_middleware(
@@ -34,13 +38,105 @@ app.add_middleware(
 async def startup_event():
     print("Starting server, pre-loading stock cache...")
     try:
+        init_market_db()
+        upsert_universe(get_nse_equity_universe())
         # Load cache, will crawl default watchlists if empty/stale
-        load_cached_stock_data()
+        cache = load_cached_stock_data()
+        record_cached_stock_snapshots(cache.get("stocks", {}))
+        start_background_crawler()
     except Exception as e:
         print(f"Error initializing cache on startup: {e}")
 
+@app.on_event("shutdown")
+async def shutdown_event():
+    stop_background_crawler()
+
 class SearchRequest(BaseModel):
     ticker: str
+
+def stock_summary_from_details(ticker, stock):
+    return {
+        "ticker": ticker,
+        "symbol": ticker.replace(".NS", ""),
+        "name": stock.get("name"),
+        "sector": stock.get("sector"),
+        "industry": stock.get("industry"),
+        "price": stock.get("price"),
+        "formatted_price": stock.get("formatted_price"),
+        "dividend_yield": stock.get("dividend_yield"),
+        "payout_ratio": stock.get("payout_ratio"),
+        "market_cap": stock.get("market_cap"),
+        "formatted_market_cap": stock.get("formatted_market_cap"),
+        "pe_ratio": stock.get("pe_ratio"),
+        "last_updated": stock.get("last_updated"),
+        "is_cached": True
+    }
+
+@app.get("/api/stocks")
+def get_stocks(
+    q: str = Query(default=""),
+    limit: int = Query(default=200, ge=1, le=1500),
+    include_universe: bool = Query(default=True)
+):
+    """
+    Returns cached stock details plus the NSE equity universe for market-wide search.
+    Cached rows include live metrics; uncached universe rows can be crawled on demand.
+    """
+    cache = load_cached_stock_data()
+    cached_stocks = [
+        stock_summary_from_details(ticker, stock)
+        for ticker, stock in cache.get("stocks", {}).items()
+    ]
+
+    universe_rows = []
+    if include_universe:
+        cached_tickers = {stock["ticker"] for stock in cached_stocks}
+        for row in get_nse_equity_universe():
+            if row["ticker"] in cached_tickers:
+                continue
+            universe_rows.append({
+                **row,
+                "sector": "Not crawled yet",
+                "industry": "Not crawled yet",
+                "price": None,
+                "formatted_price": "Crawl to load",
+                "dividend_yield": 0.0,
+                "is_cached": False
+            })
+
+    stocks = cached_stocks + universe_rows
+    query = q.strip().lower()
+    if query:
+        stocks = [
+            stock for stock in stocks
+            if query in stock.get("ticker", "").lower()
+            or query in stock.get("symbol", "").lower()
+            or query in stock.get("name", "").lower()
+            or query in stock.get("sector", "").lower()
+        ]
+
+    stocks.sort(key=lambda stock: (not stock.get("is_cached"), stock.get("symbol", "")))
+    return {
+        "count": len(stocks),
+        "stocks": stocks[:limit],
+        "cached_count": len(cached_stocks),
+        "universe_count": len(cached_stocks) + len(universe_rows)
+    }
+
+@app.get("/api/crawl/status")
+def get_background_crawl_status():
+    return crawler_runtime_status()
+
+@app.get("/api/stocks/{ticker}/history")
+def get_stock_snapshot_history(
+    ticker: str,
+    limit: int = Query(default=30, ge=1, le=200)
+):
+    resolved = resolve_ticker(ticker) or ticker.upper()
+    return {
+        "ticker": resolved,
+        "history": get_stock_history(resolved, limit=limit)
+    }
 
 @app.get("/api/calendar")
 def get_calendar(
@@ -224,7 +320,7 @@ def search_ticker(request: SearchRequest):
 @app.get("/api/analyze")
 def analyze_stock(ticker: str = Query(...)):
     """
-    Generates a deep AI analysis for a ticker using Cerebras LLM.
+    Generates a deep AI analysis for a ticker using the key-rotating AI Brain.
     Caches the analysis to prevent duplicate API costs.
     """
     resolved = resolve_ticker(ticker) or ticker
@@ -246,7 +342,19 @@ def analyze_stock(ticker: str = Query(...)):
             with open(analysis_cache_file, "r") as f:
                 cached_analysis = json.load(f)
             last_upd_str = cached_analysis.get("created_at")
-            if last_upd_str:
+            required_forecast_fields = {
+                "ideal_buy_price",
+                "target_price",
+                "stop_loss",
+                "time_horizon",
+                "confidence"
+            }
+            cached_forecast = cached_analysis.get("forecast_data") or {}
+            source_yield_matches = (
+                "source_dividend_yield" in cached_analysis
+                and abs(float(cached_analysis.get("source_dividend_yield") or 0) - float(stock_details.get("dividend_yield") or 0)) < 0.01
+            )
+            if last_upd_str and source_yield_matches and required_forecast_fields.issubset(cached_forecast.keys()):
                 last_upd = datetime.datetime.strptime(last_upd_str, "%Y-%m-%d %H:%M:%S")
                 if datetime.datetime.now() - last_upd < datetime.timedelta(days=3):
                     print(f"Returning cached AI analysis for {resolved}...")
@@ -254,111 +362,21 @@ def analyze_stock(ticker: str = Query(...)):
         except Exception as e:
             print(f"Error loading analysis cache: {e}")
             
-    # Call Cerebras API
-    print(f"Generating AI analysis for {resolved} via Cerebras...")
-    
-    system_prompt = """You are an elite Indian stock market research analyst and financial advisor.
-Your task is to analyze the provided Indian stock data and news, and write a premium, detailed, and objective investment analysis report in clean Markdown format.
-You must focus heavily on the Indian context (NSE/BSE, INR currency, Indian economic climate, RBI policies, domestic consumption, and tax rules like DDT/capital gains if relevant).
-Use the currency symbol ₹ for all monetary values. Formats large numbers in Lakhs or Crores where appropriate (e.g. ₹5,000 Cr).
-Write the report in a professional, engaging, and structured format. Avoid generic statements; be specific to the stock's actual sector and metrics.
-Do not mention the prompt. Focus on generating a high-quality report.
-"""
-
-    # Format stock stats for the prompt
-    currency = stock_details.get("currency", "INR")
-    formatted_pe = stock_details.get("pe_ratio")
-    pe_str = f"{formatted_pe:.1f}" if formatted_pe else "N/A"
-    
-    news_titles = [item.get("title") for item in stock_details.get("news", [])]
-    news_context = "\n".join([f"- {t}" for t in news_titles]) if news_titles else "No recent news."
-    
-    div_history_str = ""
-    for d in stock_details.get("dividends_history", [])[:5]:
-        div_history_str += f"- {d['date']}: ₹{d['amount']:.2f}\n"
-        
-    user_prompt = f"""Generate an investment analysis report for:
-Stock Ticker: {resolved}
-Company Name: {stock_details.get("name")}
-Sector/Industry: {stock_details.get("sector")} / {stock_details.get("industry")}
-Current Price: {stock_details.get("formatted_price")} ({currency})
-Dividend Yield: {stock_details.get("dividend_yield", 0):.2f}%
-Payout Ratio: {stock_details.get("payout_ratio", 0):.2f}%
-Market Capitalization: {stock_details.get("formatted_market_cap")}
-P/E Ratio: {pe_str}
-52-Week Range: {stock_details.get("formatted_fifty_two_low")} - {stock_details.get("formatted_fifty_two_high")}
-
-Recent Dividends:
-{div_history_str if div_history_str else "No recent dividends."}
-
-Recent Headlines:
-{news_context}
-
-In your analysis, please structure the Markdown output with:
-1. **Overview & Business Health**: Analyze their core business, competitive advantage (moat) in India, and financial health.
-2. **Upcoming Catalysts (Earnings & Dividends)**: Detail what investors should look for in their upcoming earnings reports or dividend payments. Is the dividend safe and sustainable?
-3. **Sentiment Analysis**: Provide an overall sentiment (Bullish, Bearish, or Neutral) and explain why, factoring in current Indian market trends.
-4. **Key Risks & Headwinds**: Highlight 2-3 significant risks facing the company in the Indian market (e.g., regulatory hurdles, competition, inflation).
-5. **Pros & Cons (Bullet list)**: High-level positive and negative summary.
-6. **Verdict & Score**: Give a rating score out of 10 and a brief summary opinion.
-"""
-
-    headers = {
-        "Authorization": f"Bearer {config.CEREBRAS_API_KEY}",
-        "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0"
-    }
-
-    payload = {
-        "model": config.CEREBRAS_MODEL,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
-        ],
-        "temperature": 0.2,
-        "max_tokens": 1500
-    }
-
+    # Call AIBrain to perform key-rotating AI analysis
+    print(f"Generating key-rotating AI analysis for {resolved}...")
     try:
-        response = requests.post(config.CEREBRAS_API_URL, headers=headers, json=payload, timeout=30)
-        response.raise_for_status()
-        res_json = response.json()
-        
-        analysis_content = res_json["choices"][0]["message"]["content"]
-        
-        # Structure the output response
-        analysis_data = {
-            "ticker": resolved,
-            "name": stock_details.get("name"),
-            "analysis_md": analysis_content,
-            "created_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        }
+        analysis_data = AIBrain.analyze_stock(stock_details)
         
         # Save to cache
         with open(analysis_cache_file, "w") as f:
             json.dump(analysis_data, f, indent=2)
             
         return analysis_data
-        
     except Exception as e:
-        print(f"Cerebras API call failed for {resolved}: {e}")
-        # Generate a fallback text if Cerebras fails so the app continues to function
-        fallback_md = f"""### AI Analysis Fallback
-We were unable to reach the Cerebras AI API for {stock_details.get("name")} ({resolved}). 
-However, here is an automated rule-based analysis:
-
-*   **Financial Health**: The stock is currently trading at {stock_details.get("formatted_price")} with a dividend yield of {stock_details.get("dividend_yield", 0):.2f}%.
-*   **Dividend Profile**: The payout ratio is {stock_details.get("payout_ratio", 0):.2f}%. A payout ratio below 60% is generally considered very safe and sustainable for Indian blue-chips.
-*   **Market Cap Category**: With a market cap of {stock_details.get("formatted_market_cap")}, this is a major company in the {stock_details.get("sector")} sector.
-*   **Investment View**: Please check recent news headlines for regulatory, operational, or macro changes affecting this stock in India.
-"""
-        return {
-            "ticker": resolved,
-            "name": stock_details.get("name"),
-            "analysis_md": fallback_md,
-            "created_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "is_fallback": True
-        }
+        print(f"AI Brain completely failed: {e}")
+        # Local fallback
+        fallback_data = AIBrain._generate_fallback_analysis(stock_details)
+        return fallback_data
 
 # Mount React frontend static files (if they exist)
 frontend_dist_path = os.path.join(os.path.dirname(__file__), "frontend", "dist")
@@ -372,7 +390,7 @@ if os.path.exists(frontend_dist_path):
 else:
     @app.get("/")
     def index():
-        return {"message": "Welcome to the Indian Stock Calendar API! Build/dist folder not found yet."}
+        return {"message": "Welcome to the Indian Stock Calendar API! Built by Hari Prajwal. Build/dist folder not found yet."}
 
 if __name__ == "__main__":
     import uvicorn

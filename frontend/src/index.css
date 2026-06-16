@@ -162,6 +162,31 @@ body {
   border: 1px solid rgba(16, 185, 129, 0.2);
 }
 
+.crawler-badge {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 700;
+  padding: 4px 10px;
+  border-radius: 20px;
+  border: 1px solid var(--border-color);
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.crawler-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-dark);
+}
+
+.crawler-dot.live {
+  background: var(--color-primary);
+  box-shadow: 0 0 8px var(--color-primary);
+}
+
 /* Sidebar styling */
 .app-sidebar {
   grid-area: sidebar;
@@ -263,6 +288,12 @@ body {
   align-items: center;
 }
 
+.market-count {
+  color: var(--color-primary);
+  font-weight: 800;
+  letter-spacing: 0;
+}
+
 .watchlist-items {
   display: flex;
   flex-direction: column;
@@ -324,6 +355,10 @@ body {
   font-size: 11px;
   color: var(--color-primary);
   font-weight: 500;
+}
+
+.yield-label.uncached {
+  color: var(--color-secondary);
 }
 
 /* Main Area styling */
@@ -896,6 +931,163 @@ body {
 
 .toast-container.show {
   transform: translateX(-50%) translateY(0);
+}
+
+/* Creator Badge Style */
+.creator-badge {
+  font-size: 10px;
+  color: var(--text-muted);
+  opacity: 0.65;
+  margin-top: 2px;
+  font-weight: 500;
+  letter-spacing: 0.5px;
+}
+
+/* Forecast Section */
+.forecast-section {
+  background: linear-gradient(135deg, rgba(234, 179, 8, 0.03) 0%, rgba(16, 185, 129, 0.03) 100%);
+  border: 1px solid rgba(234, 179, 8, 0.15) !important;
+  border-radius: var(--border-radius-lg);
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.2);
+}
+
+.forecast-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 700;
+  color: var(--text-main);
+  font-size: 14px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.forecast-grid {
+  display: grid;
+  grid-template-columns: 180px 1fr;
+  gap: 20px;
+  align-items: center;
+}
+
+.speedometer-col {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+}
+
+.speedometer-container {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  position: relative;
+}
+
+.speedometer-container svg {
+  filter: drop-shadow(0 0 10px rgba(16, 185, 129, 0.1));
+}
+
+.speedometer-rating {
+  font-size: 26px;
+  font-weight: 800;
+  color: var(--color-secondary);
+  line-height: 1;
+  margin-top: -10px;
+  text-shadow: 0 0 15px rgba(234, 179, 8, 0.4);
+}
+
+.speedometer-label {
+  font-size: 9px;
+  font-weight: 700;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  margin-top: 2px;
+}
+
+.forecast-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+}
+
+.forecast-metric-card {
+  padding: 12px 10px;
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid rgba(255, 255, 255, 0.04);
+  border-radius: var(--border-radius-md);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: center;
+  text-align: center;
+  transition: var(--transition-smooth);
+}
+
+.forecast-metric-card:hover {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.08);
+  transform: translateY(-1px);
+}
+
+.metric-lbl {
+  font-size: 9px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.metric-val {
+  font-size: 14px;
+  font-weight: 800;
+}
+
+.metric-val.positive {
+  color: var(--color-primary);
+  text-shadow: 0 0 10px rgba(16, 185, 129, 0.2);
+}
+
+.metric-val.danger {
+  color: var(--color-danger);
+  text-shadow: 0 0 10px rgba(244, 63, 94, 0.16);
+}
+
+.text-yellow {
+  color: var(--color-secondary);
+  text-shadow: 0 0 10px rgba(234, 179, 8, 0.2);
+}
+
+.text-muted {
+  color: var(--text-muted);
+}
+
+.forecast-summary-box {
+  background: rgba(255, 255, 255, 0.02);
+  border-left: 3px solid var(--color-info);
+  padding: 10px 14px;
+  border-radius: 0 8px 8px 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: rgba(243, 244, 246, 0.9);
+}
+
+.forecast-summary-box strong {
+  color: var(--color-info);
+}
+
+.forecast-catalyst {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
 }
 
 /* Responsive Styles */
